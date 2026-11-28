@@ -1,0 +1,6 @@
+{
+  "name": "supabase-branching-status",
+  "owner": { "name": "Poom" },
+  "description": "Supabase branching status in Claude's status bar.",
+  "plugins": [{ "name": "supabase-branching-status", "source": "./" }]
+}
