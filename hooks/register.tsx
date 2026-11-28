@@ -279,7 +279,7 @@ export const register: Register = on => {
 
     let chip
     if (c.kind === 'none') {
-      chip = <Text dimColor>No branching detected</Text>
+      chip = <Text>🔴 No branching detected</Text>
     } else if (c.kind === 'unknown') {
       chip = chipOf('🟡', 'Branching unknown')
     } else {

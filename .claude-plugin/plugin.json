@@ -1,6 +1,6 @@
 {
   "name": "supabase-branching-status",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Shows in the status bar whether any Supabase development branch is running in your organization, with a confirmed Turn off button.",
   "author": { "name": "Poom" },
   "license": "MIT",

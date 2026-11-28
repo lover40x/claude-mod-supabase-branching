@@ -110,7 +110,7 @@ test('no non-default branch reads "No branching detected", beside the app hint, 
   expect(await statusOf($)).toBe('No branching detected')
   const ui = await $.ui.mount({ ...HINT, surface: 'desktop' })
   expect(await ui.find({ type: 'Button' })).toBeUndefined()
-  expect((await ui.find({ type: 'Text', text: /No branching/ }))?.text).toBe('No branching detected')
+  expect((await ui.find({ type: 'Text', text: /No branching/ }))?.text).toBe('🔴 No branching detected')
   expect((await ui.find({ type: 'Text', text: /shortcuts/ }))?.text).toBe('? for shortcuts')
   await ui.unmount()
 })

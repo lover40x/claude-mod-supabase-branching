@@ -2,7 +2,7 @@
 
 A Claude Code mod that keeps Supabase development branches in sight, so a branch (billed by the hour, $0.01344/h on Pro) is not left running.
 
-- **A chip in the hint line under the chat box**, beside the app's own hints: `🟢 Branching on · 57m · $0.01` (for several, `3 branches · ` first, the oldest age and the total cost), a dim `No branching detected`, or `🟡 Branching unknown`. A failed check never reads as "No branching detected".
+- **A chip in the hint line under the chat box**, beside the app's own hints: `🟢 Branching on · 57m · $0.01` (for several, `3 branches · ` first, the oldest age and the total cost), `🔴 No branching detected`, or `🟡 Branching unknown`. A failed check never reads as "No branching detected".
 - **Click the chip** to open the details above the prompt: each branch with its name and project, how long it has run, what it has cost so far (at the organization's hourly branch price from `get_cost`) and a **Turn off** button, plus **Turn off all N** when there are several, and **Hide**. (The desktop draws the hint line whole, so details there can't wait for a hover.) Turn off asks first, naming the branch and project, then deletes the branch, shows the result as a toast and checks again.
 - **`/branching`**: the status with details; `/branching refresh` checks now; `/branching off` deletes every running branch (asks first).
 
