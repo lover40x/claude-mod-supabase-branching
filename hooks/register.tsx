@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { Branch, Check, TailscaleCheck } from '../types'
 import { parseServe, parseStatus, portOf, tailscaleChip, tailscaleText, targetText } from './tailscale'
@@ -28,6 +28,7 @@ const deleting = atom({ plugin: 'supabase-branching-status', key: 'deleting' } a
 const isOpen = atom({ plugin: 'supabase-branching-status', key: 'isOpen' } as const, false)
 const tailscale = atom({ plugin: 'supabase-branching-status', key: 'tailscale' } as const, { kind: 'checking' } as TailscaleCheck)
 const tailscaleBusy = atom({ plugin: 'supabase-branching-status', key: 'tailscaleBusy' } as const, false)
+const keyBusy = atom({ plugin: 'supabase-branching-status', key: 'keyBusy' } as const, false)
 
 // The Supabase connector, with the session's own sign-in: no CLI, so no macOS keychain prompt.
 const SERVER = 'plugin:supabase:supabase'
@@ -174,8 +175,10 @@ function refresh($: EngineInterface, force = false): Promise<void> {
 const TS_EVERY_MS = 20_000
 // The CLI is on PATH in a terminal; the desktop app's PATH may lack /usr/local/bin, so the usual places follow.
 const TS_BINS = ['tailscale', '/usr/local/bin/tailscale', '/opt/homebrew/bin/tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale']
-// The userConfig prompts (plugin.json), set by register: what Start a branch and Turn off hand to Claude.
-const prompts = { start: 'Start a Supabase development branch for testing.', stop: '' }
+// The userConfig settings (plugin.json), set by register: what Start a branch, Turn off, Share and Stop sharing hand to
+// Claude, and the key button's command.
+const prompts = { start: 'Start a Supabase development branch for testing.', stop: '', share: '', unshare: '' }
+const key = { command: '', cwd: '', label: 'Load key', done: '' }
 let tsBin: string | undefined
 let tsInFlight: Promise<void> | undefined
 
@@ -274,6 +277,50 @@ async function tailscaleOn($: EngineInterface): Promise<void> {
       $.ui.toast('Tailscale did not finish: Funnel may not be enabled on your tailnet (run `tailscale funnel --bg <port>` once to get the link).', { timeoutMs: 15000 })
     }
   })
+}
+
+// With the sharePrompt / unsharePrompt settings and a branch running, the switches hand the work to Claude (a skill
+// that puts a password gate in front of the branch's dev server, and deletes the password afterwards).
+async function branchRunning($: EngineInterface): Promise<boolean> {
+  return (await read($, check)).kind === 'on'
+}
+async function shareOn($: EngineInterface): Promise<void> {
+  if (prompts.share && (await branchRunning($))) {
+    await update($, isOpen, () => false)
+    handOff($, prompts.share)
+    return
+  }
+  await tailscaleOn($)
+}
+async function shareOff($: EngineInterface): Promise<void> {
+  if (prompts.unshare && (await branchRunning($))) {
+    await update($, isOpen, () => false)
+    handOff($, prompts.unshare)
+    return
+  }
+  await tailscaleOff($)
+}
+
+// The key button: runs the keyCommand setting on the person's own press (so it may read what Claude may not), shows
+// its last line, and on success tells Claude (keyDonePrompt) so it can restart what needs the key.
+async function loadKey($: EngineInterface): Promise<void> {
+  const argv = key.command.split(/\s+/).filter(Boolean)
+  if (!argv.length) return
+  await update($, keyBusy, () => true)
+  try {
+    const r = await $.process.run(argv, { timeoutMs: 60_000, ...(key.cwd ? { cwd: key.cwd } : {}) })
+    const said = (r.exitCode === 0 ? r.stdout : r.stderr || r.stdout).trim().split('\n').at(-1) ?? ''
+    if (r.exitCode !== 0) {
+      $.ui.toast(`${key.label} failed: ${shortError(said || `exit ${r.exitCode}`)}`, { timeoutMs: 10000 })
+      return
+    }
+    $.ui.toast(`${key.label}: ${said || 'done'}`, { timeoutMs: 6000 })
+    if (key.done) handOff($, key.done)
+  } catch (err) {
+    $.ui.toast(`${key.label} failed: ${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 10000 })
+  } finally {
+    await update($, keyBusy, () => false)
+  }
 }
 
 // Asks Claude in this session to start a branch (the startPrompt setting): it needs a project and a name, costs by
@@ -382,6 +429,12 @@ export const register: Register = (on, options) => {
   const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
   prompts.start = text(options.startPrompt) || prompts.start
   prompts.stop = text(options.stopPrompt)
+  prompts.share = text(options.sharePrompt)
+  prompts.unshare = text(options.unsharePrompt)
+  key.command = text(options.keyCommand)
+  key.cwd = text(options.keyCwd)
+  key.label = text(options.keyLabel) || key.label
+  key.done = text(options.keyDonePrompt)
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -472,111 +525,138 @@ export const register: Register = (on, options) => {
     const at = await $.clock.now()
     const busy = await read($, deleting)
     const tsBusy = await read($, tailscaleBusy)
+    const kBusy = await read($, keyBusy)
+    const running = c.kind === 'on'
+
+    // Every row: what it is on the left, its buttons on the right edge. Buttons are drawn with their chrome (no
+    // `plain`, which a desktop drew as bare text), all one colour (`secondary`); rows spaced (rowGap) since a button
+    // is taller than a line of text and touching rows overlapped.
+    const row = (k: string, left: RenderChildren, right: RenderChildren) => (
+      <Box key={k} flexDirection="row" justifyContent="space-between" alignItems="center" width="100%" gap={2}>
+        <Box key={`${k}-l`} flexDirection="row" gap={1} flexShrink={1}>
+          {left}
+        </Box>
+        <Box key={`${k}-r`} flexDirection="row" gap={1} flexShrink={0}>
+          {right}
+        </Box>
+      </Box>
+    )
 
     let supabase
     if (c.kind === 'on') {
       supabase = (
-        <Box key="supabase" flexDirection="column">
+        <Box key="supabase" flexDirection="column" width="100%" rowGap={1}>
           {c.branches.map(b => {
             const ms = ageMs(b, at)
             const cost = costSoFar(b, at, c.ratePerHour)
-            return (
-              <Box key={b.id} flexDirection="row" gap={1}>
-                <Text color="success">●</Text>
-                <Text>
+            return row(
+              b.id,
+              [
+                <Text key="dot" color="success">●</Text>,
+                <Text key="name">
                   {b.name} on {b.project}
-                </Text>
-                <Text dimColor>
+                </Text>,
+                <Text key="facts" dimColor>
                   {[ms === undefined ? undefined : `up ${ageText(ms)}`, cost === undefined ? undefined : moneyText(cost)].filter(Boolean).join(' · ')}
-                </Text>
-                {busy.includes(b.id) ? (
-                  <Text dimColor>deleting…</Text>
-                ) : (
-                  <Button key={`off-${b.id}`} label="Turn off" plain onPress={() => void turnOff($, [b])} />
-                )}
-              </Box>
+                </Text>,
+              ],
+              busy.includes(b.id) ? (
+                <Text dimColor>deleting…</Text>
+              ) : (
+                <Button key={`off-${b.id}`} label="Turn off" variant="secondary" onPress={() => void turnOff($, [b])} />
+              ),
             )
           })}
-          {c.ratePerHour !== undefined || c.unchecked.length || c.branches.length > 1 ? (
-            <Box flexDirection="row" gap={2}>
-              {c.ratePerHour !== undefined ? <Text dimColor>{moneyText(c.ratePerHour)}/h per branch</Text> : null}
-              {c.unchecked.length ? <Text dimColor>Not checked: {c.unchecked.join(', ')}</Text> : null}
-              {c.branches.length > 1 && !c.branches.some(b => busy.includes(b.id)) ? (
-                <Button key="off-all" label={`Turn off all ${c.branches.length}`} plain dimColor onPress={() => void turnOff($, c.branches)} />
-              ) : null}
-            </Box>
-          ) : null}
+          {key.command
+            ? row(
+                'key',
+                [<Text key="dot" dimColor>●</Text>, <Text key="what">Keys the branch's server needs</Text>],
+                kBusy ? <Text dimColor>loading…</Text> : <Button key="key-load" label={key.label} variant="secondary" onPress={() => void loadKey($)} />,
+              )
+            : null}
+          {c.ratePerHour !== undefined || c.unchecked.length || c.branches.length > 1
+            ? row(
+                'facts',
+                [
+                  c.ratePerHour !== undefined ? <Text key="rate" dimColor>{moneyText(c.ratePerHour)}/h per branch</Text> : null,
+                  c.unchecked.length ? <Text key="unchecked" dimColor>Not checked: {c.unchecked.join(', ')}</Text> : null,
+                ],
+                c.branches.length > 1 && !c.branches.some(b => busy.includes(b.id)) ? (
+                  <Button key="off-all" label={`Turn off all ${c.branches.length}`} variant="secondary" onPress={() => void turnOff($, c.branches)} />
+                ) : null,
+              )
+            : null}
         </Box>
       )
     } else if (c.kind === 'unknown') {
-      supabase = (
-        <Box key="supabase" flexDirection="row" gap={1}>
-          <Text color="warning">Branching unknown:</Text>
-          <Text dimColor wrap="truncate-end">
+      supabase = row(
+        'supabase',
+        [
+          <Text key="what" color="warning">Branching unknown:</Text>,
+          <Text key="why" dimColor wrap="truncate-end">
             {c.reason}
-          </Text>
-          <Button key="retry" label="Retry" plain onPress={() => refresh($, true)} />
-        </Box>
+          </Text>,
+        ],
+        <Button key="retry" label="Retry" variant="secondary" onPress={() => refresh($, true)} />,
       )
     } else {
-      supabase = (
-        <Box key="supabase" flexDirection="row" gap={1}>
-          <Text dimColor>●</Text>
-          <Text>{c.kind === 'none' ? 'No Supabase branch running' : 'Supabase branching: checking…'}</Text>
-          {c.kind === 'none' ? <Button key="branch-on" label="Start a branch" plain onPress={() => void branchingOn($)} /> : null}
-        </Box>
+      supabase = row(
+        'supabase',
+        [<Text key="dot" dimColor>●</Text>, <Text key="what">{c.kind === 'none' ? 'No Supabase branch running' : 'Supabase branching: checking…'}</Text>],
+        c.kind === 'none' ? <Button key="branch-on" label="Start a branch" variant="secondary" onPress={() => void branchingOn($)} /> : null,
       )
     }
 
     let tailnet
     if (t.kind === 'on') {
       tailnet = (
-        <Box key="tailscale" flexDirection="column">
-          {t.shares.map(s => (
-            <Box key={s.url} flexDirection="row" gap={1}>
-              <Text color="success">●</Text>
-              <Text>{s.isPublic ? 'Funnel (public)' : 'Serve (tailnet)'}</Text>
-              <Text>{s.url}</Text>
-              <Text dimColor>→ {targetText(s.target)}</Text>
-            </Box>
-          ))}
-          <Box flexDirection="row" gap={1}>
-            {tsBusy ? <Text dimColor>working…</Text> : <Button key="ts-off" label="Stop sharing" plain onPress={() => void tailscaleOff($)} />}
-          </Box>
-        </Box>
-      )
-    } else if (t.kind === 'off' || t.kind === 'disconnected') {
-      tailnet = (
-        <Box key="tailscale" flexDirection="row" gap={1}>
-          <Text dimColor>●</Text>
-          <Text>{t.kind === 'off' ? 'Tailscale: not sharing' : `Tailscale not connected (${t.state})`}</Text>
-          {tsBusy ? (
-            <Text dimColor>working…</Text>
-          ) : t.kind === 'off' ? (
-            <Button key="ts-on" label="Share a port" plain onPress={() => void tailscaleOn($)} />
-          ) : (
-            <Text dimColor>connect in the Tailscale app</Text>
+        <Box key="tailscale" flexDirection="column" width="100%" rowGap={1}>
+          {t.shares.map((s, i) =>
+            row(
+              s.url,
+              [
+                <Text key="dot" color="success">●</Text>,
+                <Text key="kind">{s.isPublic ? 'Funnel (public)' : 'Serve (tailnet)'}</Text>,
+                <Text key="url">{s.url}</Text>,
+                <Text key="to" dimColor>→ {targetText(s.target)}</Text>,
+              ],
+              // One Stop sharing for all shares, on the first row.
+              i > 0 ? null : tsBusy ? <Text dimColor>working…</Text> : <Button key="ts-off" label="Stop sharing" variant="secondary" onPress={() => void shareOff($)} />,
+            ),
           )}
         </Box>
       )
+    } else if (t.kind === 'off' || t.kind === 'disconnected') {
+      tailnet = row(
+        'tailscale',
+        [<Text key="dot" dimColor>●</Text>, <Text key="what">{t.kind === 'off' ? 'Tailscale: not sharing' : `Tailscale not connected (${t.state})`}</Text>],
+        tsBusy ? (
+          <Text dimColor>working…</Text>
+        ) : t.kind === 'off' ? (
+          <Button key="ts-on" label={prompts.share && running ? 'Share publicly' : 'Share a port'} variant="secondary" onPress={() => void shareOn($)} />
+        ) : (
+          <Text dimColor>connect in the Tailscale app</Text>
+        ),
+      )
     } else if (t.kind === 'unknown') {
-      tailnet = (
-        <Box key="tailscale" flexDirection="row" gap={1}>
-          <Text color="warning">Tailscale unknown:</Text>
-          <Text dimColor wrap="truncate-end">
+      tailnet = row(
+        'tailscale',
+        [
+          <Text key="what" color="warning">Tailscale unknown:</Text>,
+          <Text key="why" dimColor wrap="truncate-end">
             {t.reason}
-          </Text>
-          <Button key="ts-retry" label="Retry" plain onPress={() => void refreshTailscale($)} />
-        </Box>
+          </Text>,
+        ],
+        <Button key="ts-retry" label="Retry" variant="secondary" onPress={() => void refreshTailscale($)} />,
       )
     }
 
     return (
-      <Box flexDirection="column">
+      <Box flexDirection="column" width="100%" rowGap={1}>
         {supabase}
         {tailnet ?? null}
-        <Box flexDirection="row">
-          <Button key="hide" label="Hide" plain dimColor onPress={() => update($, isOpen, () => false)} />
+        <Box key="foot" flexDirection="row" justifyContent="flex-end" width="100%">
+          <Button key="hide" label="Hide" role="dismiss" onPress={() => update($, isOpen, () => false)} />
         </Box>
       </Box>
     )

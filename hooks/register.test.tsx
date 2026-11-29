@@ -46,11 +46,17 @@ function stubConnector(
   const asked: string[] = []
   const prompts: string[] = []
   const tsRuns: string[] = []
+  const keyRuns: { argv: string[]; cwd?: string }[] = []
   let answer = 'Delete branch'
   mock.store(on, store)
   mock.clock(on, { now: NOW })
   // A stand-in tailscale CLI: none at all while `world.tailscale` is absent.
   on('process.run', (_, e) => {
+    // A stand-in key command (KEY below): records its argv and folder, answers names only.
+    if (e.argv[0] === '/usr/local/bin/node') {
+      keyRuns.push({ argv: [...e.argv], cwd: e.init?.cwd })
+      return { value: { exitCode: 0, stdout: 'added to branch.env: HUB_API_URL, HUB_API_KEY\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     const t = world.tailscale
     if (!t) throw new Error(`spawn ${e.argv[0]} ENOENT`)
     const args = e.argv.slice(1).join(' ')
@@ -114,6 +120,7 @@ function stubConnector(
     asked,
     prompts,
     tsRuns,
+    keyRuns,
     answer: (a: string) => (answer = a),
     statuses,
     deletes: () => calls.filter(c => c.tool === 'delete_branch').map(c => c.args),
@@ -241,6 +248,59 @@ test('with a stop prompt, Turn off asks first, then hands the teardown to Claude
   c.answer('Cancel')
   expect((await $.command.run({ command: 'branching', args: 'off', ...RUN })).text).toBe('Nothing torn down.')
   expect(c.prompts.length).toBe(1)
+})
+
+const KEY = {
+  options: {
+    keyCommand: '/usr/local/bin/node /skills/e2e/scripts/add-hub-key.mjs',
+    keyCwd: '/work/app',
+    keyLabel: 'Load hub key',
+    keyDonePrompt: '/poom-e2e-branching key-loaded',
+    sharePrompt: '/poom-e2e-branching share',
+    unsharePrompt: '/poom-e2e-branching unshare',
+  },
+}
+
+test('with a key command, a running branch shows the key button; a press runs it in its folder, then tells Claude', KEY, async ($, on) => {
+  const c = stubConnector(on, { branches: { aaaaaaaaaaaaaaaaaaaa: ok({ branches: [MAIN('aaaaaaaaaaaaaaaaaaaa'), E2E] }) } })
+  await start($)
+  const band = await openDetails($)
+  expect(await band.find({ key: 'key-load' })).toBeDefined()
+  await band.press({ key: 'key-load' })
+  await band.unmount()
+  expect(c.keyRuns).toEqual([{ argv: ['/usr/local/bin/node', '/skills/e2e/scripts/add-hub-key.mjs'], cwd: '/work/app' }])
+  expect(c.prompts).toEqual(['/poom-e2e-branching key-loaded'])
+})
+
+test('no branch running: no key button, and Share asks for a port as before', KEY, async ($, on) => {
+  const c = stubConnector(on, { branches: {}, tailscale: { state: 'Running' } })
+  c.answer('Cancel')
+  await start($)
+  const band = await openDetails($)
+  expect(await band.find({ key: 'key-load' })).toBeUndefined()
+  await band.press({ key: 'ts-on' })
+  await band.unmount()
+  expect(c.asked.at(-1)).toContain('Anyone with the link can open it')
+  expect(c.prompts).toEqual([])
+})
+
+test('with share prompts and a branch running, Share and Stop sharing hand off to Claude and run no funnel', KEY, async ($, on) => {
+  const tailnet: Tailnet = { state: 'Running' }
+  const c = stubConnector(on, { branches: { aaaaaaaaaaaaaaaaaaaa: ok({ branches: [MAIN('aaaaaaaaaaaaaaaaaaaa'), E2E] }) }, tailscale: tailnet })
+  await start($)
+  const band = await openDetails($)
+  await band.press({ key: 'ts-on' })
+  await band.unmount()
+  expect(c.prompts).toEqual(['/poom-e2e-branching share'])
+  expect(c.tsRuns.some(r => r.startsWith('funnel --bg'))).toBe(false)
+
+  tailnet.serve = funnelOn(3182)
+  await $.command.run({ command: 'branching', args: 'refresh', ...RUN })
+  const shared = await openDetails($)
+  await shared.press({ key: 'ts-off' })
+  await shared.unmount()
+  expect(c.prompts).toEqual(['/poom-e2e-branching share', '/poom-e2e-branching unshare'])
+  expect(c.tsRuns).not.toContain('funnel reset')
 })
 
 test('Start a branch asks Claude in this session', async ($, on) => {
