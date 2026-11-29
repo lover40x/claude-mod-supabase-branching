@@ -1,8 +1,24 @@
 {
   "name": "supabase-branching-status",
-  "version": "0.7.2",
-  "description": "Shows in the status bar whether any Supabase development branch is running in your organization, with a confirmed Turn off button.",
-  "author": { "name": "Poom" },
+  "version": "0.9.0",
+  "description": "Shows under the chat box whether a Supabase development branch is running and whether Tailscale Funnel or Serve is sharing a port, with switches to turn each on or off.",
+  "author": {
+    "name": "Poom"
+  },
   "license": "MIT",
-  "types": "./types/index.d.ts"
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "startPrompt": {
+      "type": "string",
+      "title": "Start a branch prompt",
+      "description": "What Start a branch sends to Claude in the session, e.g. a skill command such as /my-branch-skill start.",
+      "default": "Start a Supabase development branch for testing."
+    },
+    "stopPrompt": {
+      "type": "string",
+      "title": "Turn off prompt",
+      "description": "When set, Turn off asks first and then sends this to Claude (e.g. /my-branch-skill stop) so your own teardown runs, instead of deleting the branch directly through the connector.",
+      "default": ""
+    }
+  }
 }

@@ -1,7 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Branch, Check } from '../types'
+import type { Branch, Check, TailscaleCheck } from '../types'
+import { parseServe, parseStatus, portOf, tailscaleChip, tailscaleText, targetText } from './tailscale'
 import {
   type Listing,
   type Project,
@@ -25,6 +26,8 @@ const PLUGIN = 'supabase-branching-status'
 const check = atom({ plugin: 'supabase-branching-status', key: 'check' } as const, { kind: 'checking' } as Check)
 const deleting = atom({ plugin: 'supabase-branching-status', key: 'deleting' } as const, [] as string[])
 const isOpen = atom({ plugin: 'supabase-branching-status', key: 'isOpen' } as const, false)
+const tailscale = atom({ plugin: 'supabase-branching-status', key: 'tailscale' } as const, { kind: 'checking' } as TailscaleCheck)
+const tailscaleBusy = atom({ plugin: 'supabase-branching-status', key: 'tailscaleBusy' } as const, false)
 
 // The Supabase connector, with the session's own sign-in: no CLI, so no macOS keychain prompt.
 const SERVER = 'plugin:supabase:supabase'
@@ -167,10 +170,169 @@ function refresh($: EngineInterface, force = false): Promise<void> {
   return inFlight
 }
 
+// ---- Tailscale: what this Mac shares (Funnel or Serve), read from the local CLI every 20 s in each session.
+const TS_EVERY_MS = 20_000
+// The CLI is on PATH in a terminal; the desktop app's PATH may lack /usr/local/bin, so the usual places follow.
+const TS_BINS = ['tailscale', '/usr/local/bin/tailscale', '/opt/homebrew/bin/tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale']
+// The userConfig prompts (plugin.json), set by register: what Start a branch and Turn off hand to Claude.
+const prompts = { start: 'Start a Supabase development branch for testing.', stop: '' }
+let tsBin: string | undefined
+let tsInFlight: Promise<void> | undefined
+
+// Runs the tailscale CLI; undefined when no copy of it starts.
+async function ts($: EngineInterface, args: string[], timeoutMs = 10_000) {
+  for (const bin of tsBin ? [tsBin] : TS_BINS) {
+    try {
+      const r = await $.process.run([bin, ...args], { timeoutMs })
+      tsBin = bin
+      return r
+    } catch (err) {
+      // Started but still running at the timeout: say so, don't try the next copy.
+      if (tsBin) throw err
+    }
+  }
+  return undefined
+}
+
+async function lookTailscale($: EngineInterface): Promise<TailscaleCheck> {
+  const at = await $.clock.now()
+  try {
+    const status = await ts($, ['status', '--json', '--peers=false'])
+    if (!status) return { kind: 'missing', at }
+    const { state, host } = parseStatus(status.stdout)
+    if (state !== 'Running') return { kind: 'disconnected', at, state }
+    const serve = await ts($, ['funnel', 'status', '--json'])
+    if (!serve || serve.exitCode !== 0) return { kind: 'unknown', at, reason: shortError(serve?.stderr || 'funnel status failed') }
+    const shares = parseServe(serve.stdout, host)
+    return shares.length ? { kind: 'on', at, host, shares } : { kind: 'off', at, host }
+  } catch (err) {
+    return { kind: 'unknown', at, reason: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function refreshTailscale($: EngineInterface): Promise<void> {
+  if (!tsInFlight) {
+    tsInFlight = lookTailscale($)
+      .then(t => update($, tailscale, () => t))
+      .then(() => undefined)
+      .finally(() => (tsInFlight = undefined))
+  }
+  return tsInFlight
+}
+
+async function busyWhile($: EngineInterface, work: () => Promise<void>) {
+  await update($, tailscaleBusy, () => true)
+  try {
+    await work()
+  } finally {
+    await update($, tailscaleBusy, () => false)
+    await refreshTailscale($)
+  }
+}
+
+// Stops every Funnel and Serve share on this Mac.
+function tailscaleOff($: EngineInterface): Promise<void> {
+  return busyWhile($, async () => {
+    const r = await ts($, ['funnel', 'reset'])
+    $.ui.toast(r?.exitCode === 0 ? 'Tailscale: stopped sharing.' : `Tailscale: could not stop sharing (${shortError(r?.stderr || 'no tailscale CLI')})`)
+  })
+}
+
+// Asks which local port, then shares it publicly with Funnel. Anyone with the link can open it, so it asks first.
+async function tailscaleOn($: EngineInterface): Promise<void> {
+  const t = await read($, tailscale)
+  if (t.kind === 'disconnected') {
+    $.ui.toast('Tailscale is not connected: connect it in the Tailscale app, then try again.', { timeoutMs: 8000 })
+    return
+  }
+  const last = ((await $.store.get('tailscalePort')) as number | undefined) ?? 3000
+  let answer: string
+  try {
+    answer = await $.ui.ask(
+      `Share which local port publicly with Tailscale Funnel? Anyone with the link can open it. Pick or type a port.`,
+      { options: [String(last), 'Cancel'], header: 'Tailscale' },
+    )
+  } catch {
+    return
+  }
+  const port = portOf(answer)
+  if (port === undefined) {
+    if (answer !== 'Cancel') $.ui.toast(`Not shared: "${answer}" is not a port.`)
+    return
+  }
+  await $.store.set('tailscalePort', port)
+  await busyWhile($, async () => {
+    try {
+      const r = await ts($, ['funnel', '--bg', String(port)], 20_000)
+      const out = `${r?.stdout ?? ''}${r?.stderr ?? ''}`
+      const enable = /https:\/\/login\.tailscale\.com\/f\/funnel\S*/.exec(out)?.[0]
+      if (enable) $.ui.toast(`Funnel is not enabled on your tailnet. Enable it at ${enable}, then try again.`, { timeoutMs: 15000 })
+      else if (r?.exitCode === 0) $.ui.toast(`Tailscale: sharing :${port} publicly.`)
+      else $.ui.toast(`Tailscale: could not share :${port} (${shortError(out || 'no tailscale CLI')})`, { timeoutMs: 10000 })
+    } catch {
+      // `funnel --bg` waits while Funnel is not enabled on the tailnet.
+      $.ui.toast('Tailscale did not finish: Funnel may not be enabled on your tailnet (run `tailscale funnel --bg <port>` once to get the link).', { timeoutMs: 15000 })
+    }
+  })
+}
+
+// Asks Claude in this session to start a branch (the startPrompt setting): it needs a project and a name, costs by
+// the hour, and may have steps of its own (fetch main, migrations, a dev server), so Claude runs it, not the mod.
+async function branchingOn($: EngineInterface): Promise<void> {
+  await update($, isOpen, () => false)
+  handOff($, prompts.start)
+}
+
+// Hands a setting's text to the session once it is idle: "/name args" runs that slash command (a skill included) as
+// if typed, since a submitted prompt may not start with "/"; anything else goes in as a prompt.
+function handOff($: EngineInterface, text: string): void {
+  const slash = /^\/(\S+)\s*([\s\S]*)$/.exec(text)
+  const sent = slash ? $.command.run({ command: slash[1] ?? '', args: slash[2] ?? '' }) : $.prompt.submit({ text })
+  void Promise.resolve(sent).catch(err => $.ui.toast(`Could not run ${text}: ${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 10000 }))
+}
+
+// With the stopPrompt setting: asks first, naming the branches, then hands the teardown to Claude (a skill that also
+// stops its dev server and removes local keys) instead of deleting through the connector.
+async function handOffStop($: EngineInterface, targets: readonly Branch[]): Promise<string> {
+  const names = targets.map(b => `${b.name} on ${b.project}`).join(', ')
+  const yes = 'Tear down'
+  let answer: string
+  try {
+    answer = await $.ui.ask(`Tear down ${names}? Claude will run: ${prompts.stop}`, { options: [yes, 'Cancel'], header: 'Supabase' })
+  } catch {
+    return 'Nothing torn down.'
+  }
+  if (answer !== yes) {
+    $.ui.toast('Nothing torn down.')
+    return 'Nothing torn down.'
+  }
+  await update($, isOpen, () => false)
+  handOff($, prompts.stop)
+  return `Asked Claude to tear down ${names}.`
+}
+
+// 🟢 every service shown is on, 🔴 every one is off, 🟡 anything else (one on, or one unknown).
+type Lamp = 'on' | 'off' | 'unknown'
+function lampOf(c: Check): Lamp | undefined {
+  return c.kind === 'on' ? 'on' : c.kind === 'none' ? 'off' : c.kind === 'unknown' ? 'unknown' : undefined
+}
+function tsLampOf(t: TailscaleCheck): Lamp | undefined {
+  if (t.kind === 'on') return 'on'
+  if (t.kind === 'off' || t.kind === 'disconnected') return 'off'
+  if (t.kind === 'unknown') return 'unknown'
+  return undefined
+}
+function dotOf(lamps: readonly Lamp[]): string {
+  if (lamps.every(l => l === 'on')) return '🟢'
+  if (lamps.every(l => l === 'off')) return '🔴'
+  return '🟡'
+}
+
 // Asks first, naming each branch and project; deletes only on the exact confirm label.
 async function turnOff($: EngineInterface, branches: readonly Branch[]): Promise<string> {
   const targets = branches.filter(b => b.id && b.projectRef)
   if (!targets.length) return 'No branch to turn off.'
+  if (prompts.stop) return handOffStop($, targets)
   const yes = confirmLabel(targets)
   let answer: string
   try {
@@ -216,7 +378,11 @@ function branchFacts(b: Branch, now: number, rate: number | undefined): string {
   return [ms === undefined ? '' : `, up ${ageText(ms)}`, cost === undefined ? '' : `, ${moneyText(cost)} so far`].join('')
 }
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
+  prompts.start = text(options.startPrompt) || prompts.start
+  prompts.stop = text(options.stopPrompt)
+
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'branching',
@@ -229,6 +395,8 @@ export const register: Register = on => {
 
     void refresh($)
     $.clock.every(EVERY_MS, () => refresh($))
+    void refreshTailscale($)
+    $.clock.every(TS_EVERY_MS, () => refreshTailscale($))
     return next(e)
   })
 
@@ -241,7 +409,7 @@ export const register: Register = on => {
 
   on('command.run', { command: 'branching' }, async ($, e) => {
     const arg = e.args.trim()
-    if (arg === 'refresh') await refresh($, true)
+    if (arg === 'refresh') await Promise.all([refresh($, true), refreshTailscale($)])
     // Before the first check has finished, wait for it instead of answering "checking…".
     else if ((await read($, check)).kind === 'checking') await refresh($)
     const c = await read($, check)
@@ -256,7 +424,8 @@ export const register: Register = on => {
         : c.kind === 'unknown'
           ? `\n${c.reason}`
           : ''
-    return { text: `${statusText(c, now)}${extra}` }
+    const t = await read($, tailscale)
+    return { text: `${statusText(c, now)}${extra}${t.kind === 'missing' ? '' : `\n${tailscaleText(t)}`}` }
   })
 
   // A small chip in the hint line under the chat box, beside the app's own hints (kept as drawn). The desktop draws
@@ -265,86 +434,149 @@ export const register: Register = on => {
   on('ui.render', { component: 'PromptHint' }, async ($, e, next) => {
     const engine = await next(e)
     const c = await read($, check)
-    if (c.kind === 'checking') return engine
+    const t = await read($, tailscale)
+    const lamps = [lampOf(c), tsLampOf(t)].filter((l): l is Lamp => l !== undefined)
+    if (!lamps.length) return engine
     const { Box, Button, Text } = $.ui.resolve(e)
-    // The chip: one plain Button with a Text child, which the desktop draws clickable (one with only a label was
-    // not). The desktop draws a Button in its own colours, so the colour is an emoji: 🟢 on, 🟡 unknown.
-    const chipOf = (dot: string, text: string) => (
-      <Button key="chip" plain onPress={() => update($, isOpen, open => !open)}>
-        <Text>
-          {dot} {text}
-        </Text>
-      </Button>
-    )
 
-    let chip
-    if (c.kind === 'none') {
-      chip = <Text>🔴 No branching detected</Text>
-    } else if (c.kind === 'unknown') {
-      chip = chipOf('🟡', 'Branching unknown')
-    } else {
-      const line = summaryLine(c.branches, now(c), c.ratePerHour)
-      chip = chipOf('🟢', line ? `Branching on · ${line}` : 'Branching on')
-    }
+    const branching =
+      c.kind === 'none'
+        ? 'No branching'
+        : c.kind === 'unknown'
+          ? 'Branching unknown'
+          : c.kind === 'on'
+            ? ['Branching on', summaryLine(c.branches, now(c), c.ratePerHour)].filter(Boolean).join(' · ')
+            : undefined
+    const text = [branching, tailscaleChip(t)].filter(Boolean).join(' · ')
+    // One plain Button with a Text child, which the desktop draws clickable (one with only a label was not). The
+    // desktop draws a Button in its own colours, so the colour is an emoji: 🟢 all on, 🔴 all off, 🟡 in between.
     return (
       <Box flexDirection="row" gap={2}>
         {engine}
-        {chip}
+        <Button key="chip" plain onPress={() => update($, isOpen, open => !open)}>
+          <Text>
+            {dotOf(lamps)} {text}
+          </Text>
+        </Button>
       </Box>
     )
   })
 
-  // The details, above the prompt while opened: each branch with its age, cost and Turn off; or why the check failed.
+  // The details, above the prompt while opened: a Supabase part (each branch with its age, cost and Turn off, or
+  // Start a branch) and a Tailscale part (each share with Turn off, or Share a port).
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey || !(await read($, isOpen))) return next(e)
     const c = await read($, check)
-    if (e.props.hasSurvey || !(await read($, isOpen)) || (c.kind !== 'on' && c.kind !== 'unknown')) return next(e)
+    const t = await read($, tailscale)
     const { Box, Button, Text } = $.ui.resolve(e)
-    const hide = <Button key="hide" label="Hide" plain dimColor onPress={() => update($, isOpen, () => false)} />
+    const at = await $.clock.now()
+    const busy = await read($, deleting)
+    const tsBusy = await read($, tailscaleBusy)
 
-    if (c.kind === 'unknown') {
-      return (
-        <Box flexDirection="row" gap={1}>
+    let supabase
+    if (c.kind === 'on') {
+      supabase = (
+        <Box key="supabase" flexDirection="column">
+          {c.branches.map(b => {
+            const ms = ageMs(b, at)
+            const cost = costSoFar(b, at, c.ratePerHour)
+            return (
+              <Box key={b.id} flexDirection="row" gap={1}>
+                <Text color="success">●</Text>
+                <Text>
+                  {b.name} on {b.project}
+                </Text>
+                <Text dimColor>
+                  {[ms === undefined ? undefined : `up ${ageText(ms)}`, cost === undefined ? undefined : moneyText(cost)].filter(Boolean).join(' · ')}
+                </Text>
+                {busy.includes(b.id) ? (
+                  <Text dimColor>deleting…</Text>
+                ) : (
+                  <Button key={`off-${b.id}`} label="Turn off" plain onPress={() => void turnOff($, [b])} />
+                )}
+              </Box>
+            )
+          })}
+          {c.ratePerHour !== undefined || c.unchecked.length || c.branches.length > 1 ? (
+            <Box flexDirection="row" gap={2}>
+              {c.ratePerHour !== undefined ? <Text dimColor>{moneyText(c.ratePerHour)}/h per branch</Text> : null}
+              {c.unchecked.length ? <Text dimColor>Not checked: {c.unchecked.join(', ')}</Text> : null}
+              {c.branches.length > 1 && !c.branches.some(b => busy.includes(b.id)) ? (
+                <Button key="off-all" label={`Turn off all ${c.branches.length}`} plain dimColor onPress={() => void turnOff($, c.branches)} />
+              ) : null}
+            </Box>
+          ) : null}
+        </Box>
+      )
+    } else if (c.kind === 'unknown') {
+      supabase = (
+        <Box key="supabase" flexDirection="row" gap={1}>
           <Text color="warning">Branching unknown:</Text>
           <Text dimColor wrap="truncate-end">
             {c.reason}
           </Text>
           <Button key="retry" label="Retry" plain onPress={() => refresh($, true)} />
-          {hide}
+        </Box>
+      )
+    } else {
+      supabase = (
+        <Box key="supabase" flexDirection="row" gap={1}>
+          <Text dimColor>●</Text>
+          <Text>{c.kind === 'none' ? 'No Supabase branch running' : 'Supabase branching: checking…'}</Text>
+          {c.kind === 'none' ? <Button key="branch-on" label="Start a branch" plain onPress={() => void branchingOn($)} /> : null}
         </Box>
       )
     }
 
-    const at = await $.clock.now()
-    const busy = await read($, deleting)
+    let tailnet
+    if (t.kind === 'on') {
+      tailnet = (
+        <Box key="tailscale" flexDirection="column">
+          {t.shares.map(s => (
+            <Box key={s.url} flexDirection="row" gap={1}>
+              <Text color="success">●</Text>
+              <Text>{s.isPublic ? 'Funnel (public)' : 'Serve (tailnet)'}</Text>
+              <Text>{s.url}</Text>
+              <Text dimColor>→ {targetText(s.target)}</Text>
+            </Box>
+          ))}
+          <Box flexDirection="row" gap={1}>
+            {tsBusy ? <Text dimColor>working…</Text> : <Button key="ts-off" label="Stop sharing" plain onPress={() => void tailscaleOff($)} />}
+          </Box>
+        </Box>
+      )
+    } else if (t.kind === 'off' || t.kind === 'disconnected') {
+      tailnet = (
+        <Box key="tailscale" flexDirection="row" gap={1}>
+          <Text dimColor>●</Text>
+          <Text>{t.kind === 'off' ? 'Tailscale: not sharing' : `Tailscale not connected (${t.state})`}</Text>
+          {tsBusy ? (
+            <Text dimColor>working…</Text>
+          ) : t.kind === 'off' ? (
+            <Button key="ts-on" label="Share a port" plain onPress={() => void tailscaleOn($)} />
+          ) : (
+            <Text dimColor>connect in the Tailscale app</Text>
+          )}
+        </Box>
+      )
+    } else if (t.kind === 'unknown') {
+      tailnet = (
+        <Box key="tailscale" flexDirection="row" gap={1}>
+          <Text color="warning">Tailscale unknown:</Text>
+          <Text dimColor wrap="truncate-end">
+            {t.reason}
+          </Text>
+          <Button key="ts-retry" label="Retry" plain onPress={() => void refreshTailscale($)} />
+        </Box>
+      )
+    }
+
     return (
       <Box flexDirection="column">
-        {c.branches.map(b => {
-          const ms = ageMs(b, at)
-          const cost = costSoFar(b, at, c.ratePerHour)
-          return (
-            <Box key={b.id} flexDirection="row" gap={1}>
-              <Text color="success">●</Text>
-              <Text>
-                {b.name} on {b.project}
-              </Text>
-              <Text dimColor>
-                {[ms === undefined ? undefined : `up ${ageText(ms)}`, cost === undefined ? undefined : moneyText(cost)].filter(Boolean).join(' · ')}
-              </Text>
-              {busy.includes(b.id) ? (
-                <Text dimColor>deleting…</Text>
-              ) : (
-                <Button key={`off-${b.id}`} label="Turn off" plain onPress={() => void turnOff($, [b])} />
-              )}
-            </Box>
-          )
-        })}
-        <Box flexDirection="row" gap={2}>
-          {c.ratePerHour !== undefined ? <Text dimColor>{moneyText(c.ratePerHour)}/h per branch</Text> : null}
-          {c.unchecked.length ? <Text dimColor>Not checked: {c.unchecked.join(', ')}</Text> : null}
-          {c.branches.length > 1 && !c.branches.some(b => busy.includes(b.id)) ? (
-            <Button key="off-all" label={`Turn off all ${c.branches.length}`} plain dimColor onPress={() => void turnOff($, c.branches)} />
-          ) : null}
-          {hide}
+        {supabase}
+        {tailnet ?? null}
+        <Box flexDirection="row">
+          <Button key="hide" label="Hide" plain dimColor onPress={() => update($, isOpen, () => false)} />
         </Box>
       </Box>
     )
