@@ -47,6 +47,8 @@ declare module 'claude-code' {
       tailscale: TailscaleCheck
       // A Tailscale switch is running.
       tailscaleBusy: boolean
+      // The key command is running.
+      keyBusy: boolean
       // Branch ids being deleted right now.
       deleting: string[]
       // The details above the prompt, opened by a click on the chip under the chat box.

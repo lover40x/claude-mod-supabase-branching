@@ -1,6 +1,6 @@
 {
   "name": "supabase-branching-status",
-  "version": "0.9.0",
+  "version": "0.10.1",
   "description": "Shows under the chat box whether a Supabase development branch is running and whether Tailscale Funnel or Serve is sharing a port, with switches to turn each on or off.",
   "author": {
     "name": "Poom"
@@ -18,6 +18,42 @@
       "type": "string",
       "title": "Turn off prompt",
       "description": "When set, Turn off asks first and then sends this to Claude (e.g. /my-branch-skill stop) so your own teardown runs, instead of deleting the branch directly through the connector.",
+      "default": ""
+    },
+    "sharePrompt": {
+      "type": "string",
+      "title": "Share prompt",
+      "description": "When set, the Tailscale Share button sends this to Claude while a branch runs (e.g. /my-branch-skill share) instead of asking for a port, so your own steps, such as a password gate, run.",
+      "default": ""
+    },
+    "unsharePrompt": {
+      "type": "string",
+      "title": "Stop sharing prompt",
+      "description": "When set, Stop sharing sends this to Claude while a branch runs (e.g. /my-branch-skill unshare) instead of resetting Tailscale itself, so your own cleanup runs.",
+      "default": ""
+    },
+    "keyCommand": {
+      "type": "string",
+      "title": "Key command",
+      "description": "When set, a running branch shows a key button that runs this command when you press it (words split on spaces, no shell), e.g. /usr/local/bin/node /path/to/add-key.mjs. It runs as you, so it may read files Claude may not.",
+      "default": ""
+    },
+    "keyCwd": {
+      "type": "string",
+      "title": "Key command folder",
+      "description": "The folder the key command runs in, as an absolute path.",
+      "default": ""
+    },
+    "keyLabel": {
+      "type": "string",
+      "title": "Key button label",
+      "description": "The key button's text.",
+      "default": "Load key"
+    },
+    "keyDonePrompt": {
+      "type": "string",
+      "title": "After the key prompt",
+      "description": "When set, sent to Claude after the key command succeeds (e.g. /my-branch-skill key-loaded), so it can restart what needs the key.",
       "default": ""
     }
   }
