@@ -19,10 +19,34 @@ export type Check =
   | { kind: 'on'; at: number; branches: Branch[]; unchecked: string[]; ratePerHour?: number }
   | { kind: 'unknown'; at: number; reason: string }
 
+// One thing this Mac shares through Tailscale: Funnel (public) or Serve (tailnet only).
+export type Share = {
+  // https://<machine>.<tailnet>.ts.net[:port][/path]
+  url: string
+  // What it forwards to, e.g. http://127.0.0.1:3180
+  target: string
+  // Funnel: anyone with the link; else only the tailnet.
+  isPublic: boolean
+}
+
+// What the last look at Tailscale found. "On" means sharing something, not merely connected.
+export type TailscaleCheck =
+  | { kind: 'checking' }
+  // No tailscale CLI on this machine: the chip leaves Tailscale out.
+  | { kind: 'missing'; at: number }
+  // Installed but not connected (Stopped, NeedsLogin …).
+  | { kind: 'disconnected'; at: number; state: string }
+  | { kind: 'off'; at: number; host: string }
+  | { kind: 'on'; at: number; host: string; shares: Share[] }
+  | { kind: 'unknown'; at: number; reason: string }
+
 declare module 'claude-code' {
   interface PluginState {
     'supabase-branching-status': {
       check: Check
+      tailscale: TailscaleCheck
+      // A Tailscale switch is running.
+      tailscaleBusy: boolean
       // Branch ids being deleted right now.
       deleting: string[]
       // The details above the prompt, opened by a click on the chip under the chat box.

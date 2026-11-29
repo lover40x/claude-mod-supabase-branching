@@ -23,6 +23,14 @@ const PROJECTS = [
 const MAIN = (ref: string) => ({ id: `main-${ref}`, name: 'main', is_default: true, project_ref: ref, status: 'FUNCTIONS_DEPLOYED' })
 const E2E = { id: 'b-e2e', name: 'e2e-prerelease', is_default: false, project_ref: 'newref', status: 'FUNCTIONS_DEPLOYED' }
 
+const HOST = 'mac.tail0000.ts.net'
+type Tailnet = { state: string; serve?: unknown }
+const funnelOn = (port: number) => ({
+  TCP: { '443': { HTTPS: true } },
+  Web: { [`${HOST}:443`]: { Handlers: { '/': { Proxy: `http://127.0.0.1:${port}` } } } },
+  AllowFunnel: { [`${HOST}:443`]: true },
+})
+
 type Reply = { content: { type: 'text'; text: string }[]; isError: boolean }
 const ok = (v: unknown): Reply => ({ content: [{ type: 'text', text: JSON.stringify(v) }], isError: false })
 const fail = (text: string): Reply => ({ content: [{ type: 'text', text }], isError: true })
@@ -30,15 +38,46 @@ const fail = (text: string): Reply => ({ content: [{ type: 'text', text }], isEr
 // A stand-in Supabase connector: `branches` per project ref, every call it got in `calls`.
 function stubConnector(
   on: On,
-  world: { projects?: Reply; branches: Record<string, Reply>; rate?: Reply },
+  world: { projects?: Reply; branches: Record<string, Reply>; rate?: Reply; tailscale?: Tailnet },
   store: Record<string, unknown> = {},
 ) {
   const calls: { tool: string; args: Record<string, unknown> }[] = []
   const statuses: (string | undefined)[] = []
   const asked: string[] = []
+  const prompts: string[] = []
+  const tsRuns: string[] = []
   let answer = 'Delete branch'
   mock.store(on, store)
   mock.clock(on, { now: NOW })
+  // A stand-in tailscale CLI: none at all while `world.tailscale` is absent.
+  on('process.run', (_, e) => {
+    const t = world.tailscale
+    if (!t) throw new Error(`spawn ${e.argv[0]} ENOENT`)
+    const args = e.argv.slice(1).join(' ')
+    tsRuns.push(args)
+    const out = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+    if (args === 'status --json --peers=false') return out(JSON.stringify({ BackendState: t.state, Self: { DNSName: `${HOST}.` } }))
+    if (args === 'funnel status --json') return out(t.serve ? JSON.stringify(t.serve) : '{}')
+    if (args === 'funnel reset') {
+      t.serve = undefined
+      return out('')
+    }
+    const share = /^funnel --bg (\d+)$/.exec(args)
+    if (share) {
+      t.serve = funnelOn(Number(share[1]))
+      return out(`Available on the internet:\nhttps://${HOST}/\n`)
+    }
+    return out('', 1)
+  })
+  on('prompt.submit', (_, e) => {
+    prompts.push(e.text)
+    return { text: e.text, context: [] }
+  })
+  // A skill the mod's prompts name, recorded as typed.
+  on('command.run', { command: 'poom-e2e-branching' }, (_, e) => {
+    prompts.push(`/${e.command} ${e.args}`)
+    return { text: '' }
+  })
   on('command.register', () => ({ value: { command: 'branching' } }))
   on('session.id', () => ({ value: 'this-session' }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -73,6 +112,8 @@ function stubConnector(
   return {
     calls,
     asked,
+    prompts,
+    tsRuns,
     answer: (a: string) => (answer = a),
     statuses,
     deletes: () => calls.filter(c => c.tool === 'delete_branch').map(c => c.args),
@@ -99,7 +140,7 @@ async function start($: Engine) {
   await $.command.run({ command: 'branching', args: 'refresh', ...RUN })
 }
 
-test('no non-default branch reads "No branching detected", beside the app hint, with no button', async ($, on) => {
+test('no non-default branch and no tailscale CLI reads a red "No branching" chip beside the app hint', async ($, on) => {
   const c = stubConnector(on, {
     branches: {
       aaaaaaaaaaaaaaaaaaaa: ok({ branches: [MAIN('aaaaaaaaaaaaaaaaaaaa')] }),
@@ -109,10 +150,107 @@ test('no non-default branch reads "No branching detected", beside the app hint, 
   await start($)
   expect(await statusOf($)).toBe('No branching detected')
   const ui = await $.ui.mount({ ...HINT, surface: 'desktop' })
-  expect(await ui.find({ type: 'Button' })).toBeUndefined()
-  expect((await ui.find({ type: 'Text', text: /No branching/ }))?.text).toBe('🔴 No branching detected')
+  expect((await ui.find({ type: 'Text', text: /No branching/ }))?.text).toBe('🔴 No branching')
   expect((await ui.find({ type: 'Text', text: /shortcuts/ }))?.text).toBe('? for shortcuts')
   await ui.unmount()
+  // Without a tailscale CLI, /branching says nothing of Tailscale and the details have no Tailscale row.
+  expect((await $.command.run({ command: 'branching', args: '', ...RUN })).text).not.toContain('Tailscale')
+  const band = await openDetails($)
+  expect(await band.find({ key: 'branch-on' })).toBeDefined()
+  expect(await band.find({ key: 'ts-on' })).toBeUndefined()
+  await band.unmount()
+})
+
+test('the chip is 🔴 with both off, 🟡 with one on, 🟢 with both on', async ($, on) => {
+  const tailnet: Tailnet = { state: 'Running' }
+  const world = { branches: { aaaaaaaaaaaaaaaaaaaa: ok({ branches: [MAIN('aaaaaaaaaaaaaaaaaaaa')] }) } as Record<string, Reply>, tailscale: tailnet }
+  stubConnector(on, world)
+  const chip = async () => {
+    await $.command.run({ command: 'branching', args: 'refresh', ...RUN })
+    const ui = await $.ui.mount({ ...HINT, surface: 'desktop' })
+    const text = (await ui.find({ type: 'Text', text: /ranching/ }))?.text
+    await ui.unmount()
+    return text
+  }
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  expect(await chip()).toBe('🔴 No branching · Tailscale off')
+  tailnet.serve = funnelOn(3180)
+  expect(await chip()).toBe('🟡 No branching · Funnel :3180')
+  world.branches.aaaaaaaaaaaaaaaaaaaa = ok({ branches: [MAIN('aaaaaaaaaaaaaaaaaaaa'), E2E] })
+  expect(await chip()).toBe('🟢 Branching on · Funnel :3180')
+  tailnet.state = 'Stopped'
+  expect(await chip()).toBe('🟡 Branching on · Tailscale off')
+  expect((await $.command.run({ command: 'branching', args: '', ...RUN })).text).toContain('Tailscale: not connected (Stopped)')
+})
+
+test('Tailscale details: Share a port asks for the port, shares it with Funnel; Stop sharing resets', async ($, on) => {
+  const tailnet: Tailnet = { state: 'Running' }
+  const c = stubConnector(on, { branches: {}, tailscale: tailnet }, { tailscalePort: 3180 })
+  c.answer('3180')
+  await start($)
+  const band = await openDetails($)
+  expect((await band.find({ type: 'Text', text: /not sharing/ }))?.text).toBe('Tailscale: not sharing')
+  await band.press({ key: 'ts-on' })
+  await band.unmount()
+  expect(c.asked.at(-1)).toContain('Anyone with the link can open it')
+  expect(c.tsRuns).toContain('funnel --bg 3180')
+
+  const shared = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await shared.find({ type: 'Text', text: /ts\.net/ }))?.text).toBe(`https://${HOST}`)
+  expect((await shared.find({ type: 'Text', text: /Funnel/ }))?.text).toBe('Funnel (public)')
+  await shared.press({ key: 'ts-off' })
+  await shared.unmount()
+  expect(c.tsRuns).toContain('funnel reset')
+  const after = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await after.find({ key: 'ts-on' })).toBeDefined()
+  await after.unmount()
+})
+
+test('Share a port cancelled runs no funnel', async ($, on) => {
+  const c = stubConnector(on, { branches: {}, tailscale: { state: 'Running' } })
+  c.answer('Cancel')
+  await start($)
+  const band = await openDetails($)
+  await band.press({ key: 'ts-on' })
+  await band.unmount()
+  expect(c.tsRuns.some(r => r.startsWith('funnel --bg'))).toBe(false)
+})
+
+const SKILL = { options: { startPrompt: '/poom-e2e-branching start', stopPrompt: '/poom-e2e-branching stop' } }
+
+test('with the prompts set, Start a branch sends the start prompt', SKILL, async ($, on) => {
+  const c = stubConnector(on, { branches: {} })
+  await start($)
+  const band = await openDetails($)
+  await band.press({ key: 'branch-on' })
+  await band.unmount()
+  expect(c.prompts).toEqual(['/poom-e2e-branching start'])
+})
+
+test('with a stop prompt, Turn off asks first, then hands the teardown to Claude and deletes nothing', SKILL, async ($, on) => {
+  const c = stubConnector(on, { branches: { aaaaaaaaaaaaaaaaaaaa: ok({ branches: [MAIN('aaaaaaaaaaaaaaaaaaaa'), E2E] }) } })
+  c.answer('Tear down')
+  await start($)
+  const ui = await openDetails($)
+  await ui.press({ key: 'off-b-e2e' })
+  await ui.unmount()
+  expect(c.asked).toEqual(['Tear down e2e-prerelease on Shop? Claude will run: /poom-e2e-branching stop'])
+  expect(c.prompts).toEqual(['/poom-e2e-branching stop'])
+  expect(c.deletes()).toEqual([])
+
+  c.answer('Cancel')
+  expect((await $.command.run({ command: 'branching', args: 'off', ...RUN })).text).toBe('Nothing torn down.')
+  expect(c.prompts.length).toBe(1)
+})
+
+test('Start a branch asks Claude in this session', async ($, on) => {
+  const c = stubConnector(on, { branches: {} })
+  await start($)
+  const band = await openDetails($)
+  await band.press({ key: 'branch-on' })
+  await band.unmount()
+  expect(c.prompts).toEqual(['Start a Supabase development branch for testing.'])
+  expect(c.deletes()).toEqual([])
 })
 
 test('a running branch shows a chip with no name; a click opens the details with Turn off; Hide closes them', async ($, on) => {
