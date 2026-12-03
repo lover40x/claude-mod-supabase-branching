@@ -2,19 +2,20 @@
 
 A Claude Code mod that keeps Supabase development branches in sight, so a branch (billed by the hour, $0.01344/h on Pro) is not left running. Since 0.8 it also shows whether this machine is sharing a port through Tailscale (Funnel or Serve), so a public test link isn't left open either.
 
-- **A chip in the hint line under the chat box**, beside the app's own hints, e.g. `🟢 Branching on · 57m · $0.01 · Funnel :3180`. 🟢 both on, 🔴 both off (`No branching · Tailscale off`), 🟡 in between (one on, or a check that failed). For several branches, `3 branches · ` comes first, then the oldest age and the total cost. A failed check never reads as "No branching". Without the `tailscale` CLI the chip shows branching only.
+- **A chip in the hint line under the chat box**, beside the app's own hints, e.g. `🟢 Branching on · 57m · $0.01`. Its colour follows branching alone: 🟢 a branch is running, 🔴 none (`No branching`), 🟡 the check failed (`Branching unknown`). For several branches, `3 branches · ` comes first, then the oldest age and the total cost. A failed check never reads as "No branching". While Tailscale shares a port the chip ends in `· 🌐 On` (e.g. `🟢 Branching on · 41m · $0.01 · 🌐 On`); when it doesn't, the chip says nothing of it. Tailscale's switch is a row under **Features** in the details.
 - **Click the chip** to open the details above the prompt:
   - **Supabase:** each branch with its name and project, how long it has run, what it has cost so far (at the organization's hourly branch price from `get_cost`) and a **Turn off** button, plus **Turn off all N** when there are several. Turn off asks first, naming the branch and project, then deletes the branch, shows the result as a toast and checks again. With no branch, **Start a branch** asks Claude in the session to start one, since that needs a project and a name.
-  - **Tailscale:** each share with its link and what it forwards to, and **Stop sharing** (`tailscale funnel reset`). Not sharing: **Share a port**, which asks which local port first (anyone with the link can open it) and runs `tailscale funnel --bg <port>`.
+  - **Features:** what runs beside the branch, each with its own switch. Today that is **Tailscale**: each share with its link and what it forwards to, and **Stop sharing** (`tailscale funnel reset`). Not sharing: **Share a port**, which asks which local port first (anyone with the link can open it) and runs `tailscale funnel --bg <port>`.
   - **Hide.** The desktop draws the hint line whole, so details there can't wait for a hover.
 - **`/branching`**: the status with details, Tailscale's last; `/branching refresh` checks both now; `/branching off` deletes every running branch (asks first).
 
 ## Settings
 
-Two optional settings (asked at install, or under the plugin's config):
+Optional settings (asked at install, or under the plugin's config). The main ones:
 
 - **`startPrompt`**: what **Start a branch** hands to Claude. Default: `Start a Supabase development branch for testing.` Text starting with `/` runs that slash command or skill as if typed, e.g. `/my-branch-skill start`, so your own steps run (fetch main, migrations, dev server).
 - **`stopPrompt`**: empty by default, so **Turn off** deletes the branch through the connector. When set (e.g. `/my-branch-skill stop`), **Turn off** asks first, then hands the teardown to Claude instead, so your skill can also stop its dev server and remove local keys.
+- **`keyCommand`**, **`keyCwd`**, **`keyLabel`**, **`keyDonePrompt`**: a key button on a running branch that runs your command as you (e.g. a script that adds a secret to the branch's env file), then tells Claude. **`keyNeedsFile`** (e.g. `.scratch/branch.env`) makes the button show `waiting for branch keys…` until that file exists, since a branch shows up running minutes before your start step has written its keys.
 
 Tailscale is read from the local CLI (`tailscale status --json`, `tailscale funnel status --json`) every 20 s in each session. "On" means sharing something, not merely connected.
 

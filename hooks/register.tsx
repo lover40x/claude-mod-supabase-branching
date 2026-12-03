@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { Branch, Check, TailscaleCheck } from '../types'
-import { parseServe, parseStatus, portOf, tailscaleChip, tailscaleText, targetText } from './tailscale'
+import { parseServe, parseStatus, portOf, tailscaleText, targetText } from './tailscale'
 import {
   type Listing,
   type Project,
@@ -29,6 +29,7 @@ const isOpen = atom({ plugin: 'supabase-branching-status', key: 'isOpen' } as co
 const tailscale = atom({ plugin: 'supabase-branching-status', key: 'tailscale' } as const, { kind: 'checking' } as TailscaleCheck)
 const tailscaleBusy = atom({ plugin: 'supabase-branching-status', key: 'tailscaleBusy' } as const, false)
 const keyBusy = atom({ plugin: 'supabase-branching-status', key: 'keyBusy' } as const, false)
+const keyReady = atom({ plugin: 'supabase-branching-status', key: 'keyReady' } as const, false)
 
 // The Supabase connector, with the session's own sign-in: no CLI, so no macOS keychain prompt.
 const SERVER = 'plugin:supabase:supabase'
@@ -178,7 +179,9 @@ const TS_BINS = ['tailscale', '/usr/local/bin/tailscale', '/opt/homebrew/bin/tai
 // The userConfig settings (plugin.json), set by register: what Start a branch, Turn off, Share and Stop sharing hand to
 // Claude, and the key button's command.
 const prompts = { start: 'Start a Supabase development branch for testing.', stop: '', share: '', unshare: '' }
-const key = { command: '', cwd: '', label: 'Load key', done: '' }
+const key = { command: '', cwd: '', label: 'Load key', done: '', needs: '' }
+// While the details are open on a running branch, how often to look for the key command's file (keyNeedsFile).
+const KEY_FILE_EVERY_MS = 5_000
 let tsBin: string | undefined
 let tsInFlight: Promise<void> | undefined
 
@@ -301,11 +304,44 @@ async function shareOff($: EngineInterface): Promise<void> {
   await tailscaleOff($)
 }
 
+// Whether the keyNeedsFile setting's file exists (absolute, or in keyCwd); true when no file is set. A branch shows up
+// running minutes before the skill that started it has written its keys, and the key command fails until then, so the
+// button waits for this file instead of being pressed too early.
+async function lookKeyFile($: EngineInterface): Promise<boolean> {
+  if (!key.needs) return true
+  let ready = false
+  try {
+    const r = await $.process.run(['/bin/test', '-e', key.needs], { timeoutMs: 5_000, ...(key.cwd ? { cwd: key.cwd } : {}) })
+    ready = r.exitCode === 0
+  } catch {
+    ready = false
+  }
+  if ((await read($, keyReady)) !== ready) await update($, keyReady, () => ready)
+  return ready
+}
+
+// Looks for the key file only while someone can see the button: details open, a branch running.
+async function watchKeyFile($: EngineInterface): Promise<void> {
+  if (!key.needs || !key.command) return
+  if (!(await read($, isOpen)) || (await read($, check)).kind !== 'on') return
+  await lookKeyFile($)
+}
+
+// A click on the chip opens or closes the details; opening looks for the key file at once.
+async function toggleDetails($: EngineInterface): Promise<void> {
+  await update($, isOpen, open => !open)
+  await watchKeyFile($)
+}
+
 // The key button: runs the keyCommand setting on the person's own press (so it may read what Claude may not), shows
 // its last line, and on success tells Claude (keyDonePrompt) so it can restart what needs the key.
 async function loadKey($: EngineInterface): Promise<void> {
   const argv = key.command.split(/\s+/).filter(Boolean)
   if (!argv.length) return
+  if (!(await lookKeyFile($))) {
+    $.ui.toast(`${key.label}: the branch's keys aren't written yet (${key.needs}). The button comes back once they are.`, { timeoutMs: 8000 })
+    return
+  }
   await update($, keyBusy, () => true)
   try {
     const r = await $.process.run(argv, { timeoutMs: 60_000, ...(key.cwd ? { cwd: key.cwd } : {}) })
@@ -358,21 +394,10 @@ async function handOffStop($: EngineInterface, targets: readonly Branch[]): Prom
   return `Asked Claude to tear down ${names}.`
 }
 
-// 🟢 every service shown is on, 🔴 every one is off, 🟡 anything else (one on, or one unknown).
-type Lamp = 'on' | 'off' | 'unknown'
-function lampOf(c: Check): Lamp | undefined {
-  return c.kind === 'on' ? 'on' : c.kind === 'none' ? 'off' : c.kind === 'unknown' ? 'unknown' : undefined
-}
-function tsLampOf(t: TailscaleCheck): Lamp | undefined {
-  if (t.kind === 'on') return 'on'
-  if (t.kind === 'off' || t.kind === 'disconnected') return 'off'
-  if (t.kind === 'unknown') return 'unknown'
-  return undefined
-}
-function dotOf(lamps: readonly Lamp[]): string {
-  if (lamps.every(l => l === 'on')) return '🟢'
-  if (lamps.every(l => l === 'off')) return '🔴'
-  return '🟡'
+// The chip's colour follows branching alone: 🟢 a branch running, 🔴 none, 🟡 the check failed; no chip while still
+// checking. Tailscale adds "🌐 On" to its text while sharing, never a colour; its switch is a row in the details.
+function dotOf(c: Check): string | undefined {
+  return c.kind === 'on' ? '🟢' : c.kind === 'none' ? '🔴' : c.kind === 'unknown' ? '🟡' : undefined
 }
 
 // Asks first, naming each branch and project; deletes only on the exact confirm label.
@@ -435,6 +460,7 @@ export const register: Register = (on, options) => {
   key.cwd = text(options.keyCwd)
   key.label = text(options.keyLabel) || key.label
   key.done = text(options.keyDonePrompt)
+  key.needs = text(options.keyNeedsFile)
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -450,6 +476,7 @@ export const register: Register = (on, options) => {
     $.clock.every(EVERY_MS, () => refresh($))
     void refreshTailscale($)
     $.clock.every(TS_EVERY_MS, () => refreshTailscale($))
+    if (key.needs && key.command) $.clock.every(KEY_FILE_EVERY_MS, () => watchKeyFile($))
     return next(e)
   })
 
@@ -487,28 +514,27 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'PromptHint' }, async ($, e, next) => {
     const engine = await next(e)
     const c = await read($, check)
-    const t = await read($, tailscale)
-    const lamps = [lampOf(c), tsLampOf(t)].filter((l): l is Lamp => l !== undefined)
-    if (!lamps.length) return engine
+    const dot = dotOf(c)
+    if (!dot) return engine
     const { Box, Button, Text } = $.ui.resolve(e)
 
+    const t = await read($, tailscale)
     const branching =
-      c.kind === 'none'
-        ? 'No branching'
-        : c.kind === 'unknown'
-          ? 'Branching unknown'
-          : c.kind === 'on'
-            ? ['Branching on', summaryLine(c.branches, now(c), c.ratePerHour)].filter(Boolean).join(' · ')
-            : undefined
-    const text = [branching, tailscaleChip(t)].filter(Boolean).join(' · ')
+      c.kind === 'on'
+        ? ['Branching on', summaryLine(c.branches, now(c), c.ratePerHour)].filter(Boolean).join(' · ')
+        : c.kind === 'none'
+          ? 'No branching'
+          : 'Branching unknown'
+    // Tailscale joins the chip only while it shares something (a link someone could open); off says nothing.
+    const text = t.kind === 'on' ? `${branching} · 🌐 On` : branching
     // One plain Button with a Text child, which the desktop draws clickable (one with only a label was not). The
-    // desktop draws a Button in its own colours, so the colour is an emoji: 🟢 all on, 🔴 all off, 🟡 in between.
+    // desktop draws a Button in its own colours, so the colour is an emoji.
     return (
       <Box flexDirection="row" gap={2}>
         {engine}
-        <Button key="chip" plain onPress={() => update($, isOpen, open => !open)}>
+        <Button key="chip" plain onPress={() => toggleDetails($)}>
           <Text>
-            {dotOf(lamps)} {text}
+            {dot} {text}
           </Text>
         </Button>
       </Box>
@@ -526,6 +552,7 @@ export const register: Register = (on, options) => {
     const busy = await read($, deleting)
     const tsBusy = await read($, tailscaleBusy)
     const kBusy = await read($, keyBusy)
+    const kReady = !key.needs || (await read($, keyReady))
     const running = c.kind === 'on'
 
     // Every row: what it is on the left, its buttons on the right edge. Buttons are drawn with their chrome (no
@@ -571,7 +598,13 @@ export const register: Register = (on, options) => {
             ? row(
                 'key',
                 [<Text key="dot" dimColor>●</Text>, <Text key="what">Keys the branch's server needs</Text>],
-                kBusy ? <Text dimColor>loading…</Text> : <Button key="key-load" label={key.label} variant="secondary" onPress={() => void loadKey($)} />,
+                kBusy ? (
+                  <Text dimColor>loading…</Text>
+                ) : !kReady ? (
+                  <Text key="key-wait" dimColor>waiting for branch keys…</Text>
+                ) : (
+                  <Button key="key-load" label={key.label} variant="secondary" onPress={() => void loadKey($)} />
+                ),
               )
             : null}
           {c.ratePerHour !== undefined || c.unchecked.length || c.branches.length > 1
@@ -616,6 +649,7 @@ export const register: Register = (on, options) => {
               s.url,
               [
                 <Text key="dot" color="success">●</Text>,
+                <Text key="name">Tailscale</Text>,
                 <Text key="kind">{s.isPublic ? 'Funnel (public)' : 'Serve (tailnet)'}</Text>,
                 <Text key="url">{s.url}</Text>,
                 <Text key="to" dimColor>→ {targetText(s.target)}</Text>,
@@ -629,7 +663,11 @@ export const register: Register = (on, options) => {
     } else if (t.kind === 'off' || t.kind === 'disconnected') {
       tailnet = row(
         'tailscale',
-        [<Text key="dot" dimColor>●</Text>, <Text key="what">{t.kind === 'off' ? 'Tailscale: not sharing' : `Tailscale not connected (${t.state})`}</Text>],
+        [
+          <Text key="dot" dimColor>●</Text>,
+          <Text key="name">Tailscale</Text>,
+          <Text key="what" dimColor>{t.kind === 'off' ? 'not sharing' : `not connected (${t.state})`}</Text>,
+        ],
         tsBusy ? (
           <Text dimColor>working…</Text>
         ) : t.kind === 'off' ? (
@@ -654,6 +692,8 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column" width="100%" rowGap={1}>
         {supabase}
+        {/* Features: what runs beside the branch, each a row with its own switch. Tailscale is the first. */}
+        {tailnet ? <Text key="features" dimColor>Features</Text> : null}
         {tailnet ?? null}
         <Box key="foot" flexDirection="row" justifyContent="flex-end" width="100%">
           <Button key="hide" label="Hide" role="dismiss" onPress={() => update($, isOpen, () => false)} />

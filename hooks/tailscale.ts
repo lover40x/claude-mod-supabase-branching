@@ -43,24 +43,6 @@ export function targetText(target: string): string {
   return m?.[1] ?? target
 }
 
-// The chip's part: "Funnel :3180", "Serve :3000", "Tailscale off", "Tailscale unknown"; none while missing or checking.
-export function tailscaleChip(t: TailscaleCheck): string | undefined {
-  switch (t.kind) {
-    case 'on': {
-      const kind = t.shares.some(s => s.isPublic) ? 'Funnel' : 'Serve'
-      const targets = [...new Set(t.shares.map(s => targetText(s.target)))]
-      return `${kind} ${targets.join(', ')}`.trim()
-    }
-    case 'off':
-    case 'disconnected':
-      return 'Tailscale off'
-    case 'unknown':
-      return 'Tailscale unknown'
-    default:
-      return undefined
-  }
-}
-
 // For /branching: one line.
 export function tailscaleText(t: TailscaleCheck): string {
   switch (t.kind) {

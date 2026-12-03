@@ -49,6 +49,8 @@ declare module 'claude-code' {
       tailscaleBusy: boolean
       // The key command is running.
       keyBusy: boolean
+      // The keyNeedsFile setting's file exists, so the key command can run.
+      keyReady: boolean
       // Branch ids being deleted right now.
       deleting: string[]
       // The details above the prompt, opened by a click on the chip under the chat box.
