@@ -38,7 +38,7 @@ const fail = (text: string): Reply => ({ content: [{ type: 'text', text }], isEr
 // A stand-in Supabase connector: `branches` per project ref, every call it got in `calls`.
 function stubConnector(
   on: On,
-  world: { projects?: Reply; branches: Record<string, Reply>; rate?: Reply; tailscale?: Tailnet },
+  world: { projects?: Reply; branches: Record<string, Reply>; rate?: Reply; tailscale?: Tailnet; keyFile?: boolean },
   store: Record<string, unknown> = {},
 ) {
   const calls: { tool: string; args: Record<string, unknown> }[] = []
@@ -47,6 +47,7 @@ function stubConnector(
   const prompts: string[] = []
   const tsRuns: string[] = []
   const keyRuns: { argv: string[]; cwd?: string }[] = []
+  const fileLooks: { path: string; cwd?: string }[] = []
   let answer = 'Delete branch'
   mock.store(on, store)
   mock.clock(on, { now: NOW })
@@ -56,6 +57,11 @@ function stubConnector(
     if (e.argv[0] === '/usr/local/bin/node') {
       keyRuns.push({ argv: [...e.argv], cwd: e.init?.cwd })
       return { value: { exitCode: 0, stdout: 'added to branch.env: HUB_API_URL, HUB_API_KEY\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    // A stand-in `test -e` for the key file: there while `world.keyFile` is true.
+    if (e.argv[0] === '/bin/test') {
+      fileLooks.push({ path: e.argv.at(-1) ?? '', cwd: e.init?.cwd })
+      return { value: { exitCode: world.keyFile ? 0 : 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     const t = world.tailscale
     if (!t) throw new Error(`spawn ${e.argv[0]} ENOENT`)
@@ -121,6 +127,7 @@ function stubConnector(
     prompts,
     tsRuns,
     keyRuns,
+    fileLooks,
     answer: (a: string) => (answer = a),
     statuses,
     deletes: () => calls.filter(c => c.tool === 'delete_branch').map(c => c.args),
@@ -168,7 +175,7 @@ test('no non-default branch and no tailscale CLI reads a red "No branching" chip
   await band.unmount()
 })
 
-test('the chip is 🔴 with both off, 🟡 with one on, 🟢 with both on', async ($, on) => {
+test('the chip colour follows branching alone; "🌐 On" only while Tailscale shares; Tailscale is a feature row', async ($, on) => {
   const tailnet: Tailnet = { state: 'Running' }
   const world = { branches: { aaaaaaaaaaaaaaaaaaaa: ok({ branches: [MAIN('aaaaaaaaaaaaaaaaaaaa')] }) } as Record<string, Reply>, tailscale: tailnet }
   stubConnector(on, world)
@@ -180,13 +187,21 @@ test('the chip is 🔴 with both off, 🟡 with one on, 🟢 with both on', asyn
     return text
   }
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  expect(await chip()).toBe('🔴 No branching · Tailscale off')
+  expect(await chip()).toBe('🔴 No branching')
   tailnet.serve = funnelOn(3180)
-  expect(await chip()).toBe('🟡 No branching · Funnel :3180')
+  expect(await chip()).toBe('🔴 No branching · 🌐 On')
+  const sharing = await openDetails($)
+  expect((await sharing.find({ type: 'Text', text: /Features/ }))?.text).toBe('Features')
+  expect((await sharing.find({ type: 'Text', text: /^Tailscale$/ }))?.text).toBe('Tailscale')
+  expect((await sharing.find({ type: 'Text', text: /Funnel/ }))?.text).toBe('Funnel (public)')
+  await sharing.press({ key: 'hide' })
+  await sharing.unmount()
   world.branches.aaaaaaaaaaaaaaaaaaaa = ok({ branches: [MAIN('aaaaaaaaaaaaaaaaaaaa'), E2E] })
-  expect(await chip()).toBe('🟢 Branching on · Funnel :3180')
+  expect(await chip()).toBe('🟢 Branching on · 🌐 On')
+  tailnet.serve = undefined
+  expect(await chip()).toBe('🟢 Branching on')
   tailnet.state = 'Stopped'
-  expect(await chip()).toBe('🟡 Branching on · Tailscale off')
+  expect(await chip()).toBe('🟢 Branching on')
   expect((await $.command.run({ command: 'branching', args: '', ...RUN })).text).toContain('Tailscale: not connected (Stopped)')
 })
 
@@ -196,7 +211,8 @@ test('Tailscale details: Share a port asks for the port, shares it with Funnel; 
   c.answer('3180')
   await start($)
   const band = await openDetails($)
-  expect((await band.find({ type: 'Text', text: /not sharing/ }))?.text).toBe('Tailscale: not sharing')
+  expect((await band.find({ type: 'Text', text: /not sharing/ }))?.text).toBe('not sharing')
+  expect((await band.find({ type: 'Text', text: /Features/ }))?.text).toBe('Features')
   await band.press({ key: 'ts-on' })
   await band.unmount()
   expect(c.asked.at(-1)).toContain('Anyone with the link can open it')
@@ -269,6 +285,32 @@ test('with a key command, a running branch shows the key button; a press runs it
   await band.press({ key: 'key-load' })
   await band.unmount()
   expect(c.keyRuns).toEqual([{ argv: ['/usr/local/bin/node', '/skills/e2e/scripts/add-hub-key.mjs'], cwd: '/work/app' }])
+  expect(c.prompts).toEqual(['/poom-e2e-branching key-loaded'])
+})
+
+const KEY_WAITS = { options: { ...KEY.options, keyNeedsFile: '.scratch/branch.env' } }
+
+test('with keyNeedsFile, the key button waits until the file exists, then runs', KEY_WAITS, async ($, on) => {
+  const world = { branches: { aaaaaaaaaaaaaaaaaaaa: ok({ branches: [MAIN('aaaaaaaaaaaaaaaaaaaa'), E2E] }) }, keyFile: false }
+  const c = stubConnector(on, world)
+  await start($)
+  const band = await openDetails($)
+  expect(c.fileLooks.at(-1)).toEqual({ path: '.scratch/branch.env', cwd: '/work/app' })
+  expect(await band.find({ key: 'key-load' })).toBeUndefined()
+  expect((await band.find({ type: 'Text', text: /waiting for branch keys/ }))?.text).toBe('waiting for branch keys…')
+  await band.unmount()
+  expect(c.keyRuns).toEqual([])
+
+  // The start step writes the file; the next look (on opening, and every 5 s while open) brings the button back.
+  world.keyFile = true
+  const hint = await $.ui.mount({ ...HINT, surface: 'desktop' })
+  await hint.press({ key: 'chip' })
+  await hint.unmount()
+  const ready = await openDetails($)
+  expect(await ready.find({ type: 'Text', text: /waiting for branch keys/ })).toBeUndefined()
+  await ready.press({ key: 'key-load' })
+  await ready.unmount()
+  expect(c.keyRuns.length).toBe(1)
   expect(c.prompts).toEqual(['/poom-e2e-branching key-loaded'])
 })
 
@@ -347,6 +389,9 @@ test('a failed check reads unknown, never "No branching detected", and stops at 
   await start($)
   expect(await statusOf($)).toBe('Branching: unknown (check failed)')
   expect(c.calls.filter(x => x.tool === 'list_branches').map(x => x.args.project_id)).toEqual(['aaaaaaaaaaaaaaaaaaaa'])
+  const hint = await $.ui.mount({ ...HINT, surface: 'desktop' })
+  expect((await hint.find({ type: 'Text', text: /ranching/ }))?.text).toBe('🟡 Branching unknown')
+  await hint.unmount()
   const ui = await openDetails($)
   expect(await ui.find({ key: 'retry' })).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /signing in/ }))?.text).toContain('Shop')
