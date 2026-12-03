@@ -345,6 +345,80 @@ test('with share prompts and a branch running, Share and Stop sharing hand off t
   expect(c.tsRuns).not.toContain('funnel reset')
 })
 
+const FEATURES = { options: { featuresDir: '/fx/', featurePrompt: '/poom-e2e-branching feature' } }
+const STATUS = (states: Record<string, string>) =>
+  JSON.stringify({
+    repo: 'HROS',
+    branchRef: 'newref',
+    at: NOW,
+    features: [
+      { name: 'sms', label: 'SMS (ClickSend)', state: states.sms ?? 'off', outside: true },
+      { name: 'aiGateway', label: 'AI Gateway', state: states.aiGateway ?? 'on', outside: false },
+    ],
+  })
+
+test('features: a row per feature from the launcher file; a switch hands the change to Claude, asking first for outside ones', FEATURES, async ($, on) => {
+  const files: Record<string, string> = { '/fx/newref.json': STATUS({}) }
+  const reads: string[] = []
+  on('fs.read', (_, e) => {
+    reads.push(e.path)
+    const text = files[e.path]
+    if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
+    return { value: text }
+  })
+  const c = stubConnector(on, { branches: { aaaaaaaaaaaaaaaaaaaa: ok({ branches: [MAIN('aaaaaaaaaaaaaaaaaaaa'), E2E] }) } })
+  await start($)
+  const band = await openDetails($)
+  expect(reads).toContain('/fx/newref.json')
+  expect((await band.find({ type: 'Text', text: /Features/ }))?.text).toBe('Features')
+  expect((await band.find({ type: 'Text', text: /ClickSend/ }))?.text).toBe('SMS (ClickSend)')
+  expect((await band.find({ type: 'Text', text: /reaches people outside/ }))?.text).toBe('off · reaches people outside')
+  // A cost-only feature switches without asking.
+  await band.press({ key: 'feat-aiGateway' })
+  expect(c.prompts).toEqual(['/poom-e2e-branching feature aiGateway off'])
+  expect(c.asked).toEqual([])
+  await band.unmount()
+
+  // Until the file says so, the row waits.
+  const waiting = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await waiting.find({ type: 'Text', text: /switching/ }))?.text).toBe('switching off…')
+  await waiting.unmount()
+  files['/fx/newref.json'] = STATUS({ aiGateway: 'off' })
+  // Closing and opening the details looks again, as the 5 s timer does while they stay open.
+  const hint = await $.ui.mount({ ...HINT, surface: 'desktop' })
+  await hint.press({ key: 'chip' })
+  await hint.press({ key: 'chip' })
+  await hint.unmount()
+  const done = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await done.find({ type: 'Text', text: /^off$/ }))?.text).toBe('off')
+  expect(await done.find({ type: 'Text', text: /switching/ })).toBeUndefined()
+
+  // An outside feature asks first; cancelled, nothing goes to Claude.
+  c.answer('Cancel')
+  await done.press({ key: 'feat-sms' })
+  expect(c.asked.at(-1)).toContain('can reach real people')
+  expect(c.prompts).toEqual(['/poom-e2e-branching feature aiGateway off'])
+  // Said yes: it goes, marked confirmed so Claude doesn't ask again.
+  c.answer('Turn on SMS (ClickSend)')
+  await done.press({ key: 'feat-sms' })
+  expect(c.prompts.at(-1)).toBe('/poom-e2e-branching feature sms on confirmed')
+  await done.unmount()
+})
+
+test('features: no featuresDir setting, no feature rows and no file reads', async ($, on) => {
+  const reads: string[] = []
+  on('fs.read', (_, e) => {
+    reads.push(e.path)
+    throw new Error('ENOENT')
+  })
+  stubConnector(on, { branches: { aaaaaaaaaaaaaaaaaaaa: ok({ branches: [MAIN('aaaaaaaaaaaaaaaaaaaa'), E2E] }) } })
+  await start($)
+  const band = await openDetails($)
+  expect(await band.find({ key: 'feat-aiGateway' })).toBeUndefined()
+  expect(reads).toEqual([])
+  await band.unmount()
+})
+
 test('Start a branch asks Claude in this session', async ($, on) => {
   const c = stubConnector(on, { branches: {} })
   await start($)

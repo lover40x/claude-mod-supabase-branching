@@ -47,6 +47,7 @@ export function parseBranches(text: string, project: Project): Branch[] {
       name: String(r.name ?? r.id),
       project: project.name,
       projectRef: project.ref,
+      ...(typeof r.project_ref === 'string' && r.project_ref !== project.ref ? { ref: r.project_ref } : {}),
       status: String(r.status ?? ''),
       ...(typeof r.created_at === 'string' ? { createdAt: r.created_at } : {}),
     }))

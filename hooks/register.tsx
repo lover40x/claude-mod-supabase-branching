@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Branch, Check, TailscaleCheck } from '../types'
+import type { Branch, Check, Feature, FeatureStatus, TailscaleCheck } from '../types'
 import { parseServe, parseStatus, portOf, tailscaleText, targetText } from './tailscale'
 import {
   type Listing,
@@ -30,6 +30,8 @@ const tailscale = atom({ plugin: 'supabase-branching-status', key: 'tailscale' }
 const tailscaleBusy = atom({ plugin: 'supabase-branching-status', key: 'tailscaleBusy' } as const, false)
 const keyBusy = atom({ plugin: 'supabase-branching-status', key: 'keyBusy' } as const, false)
 const keyReady = atom({ plugin: 'supabase-branching-status', key: 'keyReady' } as const, false)
+const features = atom({ plugin: 'supabase-branching-status', key: 'features' } as const, {} as Record<string, FeatureStatus>)
+const featureBusy = atom({ plugin: 'supabase-branching-status', key: 'featureBusy' } as const, {} as Record<string, { want: string; at: number }>)
 
 // The Supabase connector, with the session's own sign-in: no CLI, so no macOS keychain prompt.
 const SERVER = 'plugin:supabase:supabase'
@@ -180,6 +182,12 @@ const TS_BINS = ['tailscale', '/usr/local/bin/tailscale', '/opt/homebrew/bin/tai
 // Claude, and the key button's command.
 const prompts = { start: 'Start a Supabase development branch for testing.', stop: '', share: '', unshare: '' }
 const key = { command: '', cwd: '', label: 'Load key', done: '', needs: '' }
+// The featuresDir setting: the folder where a branch's launcher writes <branch ref>.json, its features as started; and
+// featurePrompt, what a feature's switch hands to Claude, followed by "<name> <on|off>" (and "confirmed" when the
+// person already said yes to an outside feature here). Either empty: no feature rows.
+const feature = { dir: '', prompt: '' }
+// A switch not seen in the status file after this long is dropped (Claude was told no, or the restart failed).
+const FEATURE_BUSY_MS = 3 * 60_000
 // While the details are open on a running branch, how often to look for the key command's file (keyNeedsFile).
 const KEY_FILE_EVERY_MS = 5_000
 let tsBin: string | undefined
@@ -327,10 +335,88 @@ async function watchKeyFile($: EngineInterface): Promise<void> {
   await lookKeyFile($)
 }
 
-// A click on the chip opens or closes the details; opening looks for the key file at once.
+// A launcher's status file, checked so a malformed one shows nothing instead of breaking the details.
+function parseFeatureStatus(text: string): FeatureStatus | undefined {
+  try {
+    const v = JSON.parse(text) as Partial<FeatureStatus>
+    if (typeof v.branchRef !== 'string' || !Array.isArray(v.features)) return undefined
+    const list = v.features
+      .filter((f): f is Feature => !!f && typeof f.name === 'string' && typeof f.state === 'string')
+      .map(f => ({ name: f.name, label: typeof f.label === 'string' && f.label ? f.label : f.name, state: f.state, outside: f.outside === true }))
+    return { repo: typeof v.repo === 'string' ? v.repo : '', branchRef: v.branchRef, at: Number(v.at) || 0, features: list }
+  } catch {
+    return undefined
+  }
+}
+
+// Reads each running branch's status file; a branch without one (another launcher, not started yet) shows no rows.
+// Clears a pending switch once the file shows the wanted state, or after FEATURE_BUSY_MS.
+async function lookFeatures($: EngineInterface): Promise<void> {
+  if (!feature.dir) return
+  const c = await read($, check)
+  const refs = c.kind === 'on' ? c.branches.map(b => b.ref).filter((r): r is string => !!r) : []
+  const next: Record<string, FeatureStatus> = {}
+  for (const ref of refs) {
+    try {
+      const s = parseFeatureStatus(await $.fs.read(`${feature.dir}/${ref}.json`))
+      if (s && s.branchRef === ref) next[ref] = s
+    } catch {
+      // No file: nothing to show for this branch.
+    }
+  }
+  const before = await read($, features)
+  if (JSON.stringify(before) !== JSON.stringify(next)) await update($, features, () => next)
+  const now = await $.clock.now()
+  const busy = await read($, featureBusy)
+  const kept = Object.fromEntries(
+    Object.entries(busy).filter(([k, b]) => {
+      const [ref, name] = k.split(':')
+      const seen = next[ref ?? '']?.features.find(f => f.name === name)
+      return seen?.state !== b.want && now - b.at < FEATURE_BUSY_MS
+    }),
+  )
+  if (Object.keys(kept).length !== Object.keys(busy).length) await update($, featureBusy, () => kept)
+}
+
+// Looks only while someone can see the rows: details open, a branch running.
+async function watchFeatures($: EngineInterface): Promise<void> {
+  if (!feature.dir) return
+  if (!(await read($, isOpen)) || (await read($, check)).kind !== 'on') return
+  await lookFeatures($)
+}
+
+// A feature's switch: asks first before turning on one that reaches people outside, then hands the change to Claude,
+// which saves it for this run and restarts the branch's server. The row shows "switching…" until the file agrees.
+async function setFeature($: EngineInterface, ref: string, f: Feature, want: 'on' | 'off'): Promise<void> {
+  if (!feature.prompt) return
+  let confirmed = false
+  if (want === 'on' && f.outside) {
+    const yes = `Turn on ${f.label}`
+    let answer: string
+    try {
+      answer = await $.ui.ask(
+        `Turn on ${f.label} on the production copy? It can reach real people (it sends for real, to the people in the copied data). The server restarts.`,
+        { options: [yes, 'Cancel'], header: 'Feature' },
+      )
+    } catch {
+      return
+    }
+    if (answer !== yes) {
+      $.ui.toast(`${f.label} stays off.`)
+      return
+    }
+    confirmed = true
+  }
+  const at = await $.clock.now()
+  await update($, featureBusy, b => ({ ...b, [`${ref}:${f.name}`]: { want, at } }))
+  handOff($, `${feature.prompt} ${f.name} ${want}${confirmed ? ' confirmed' : ''}`)
+}
+
+// A click on the chip opens or closes the details; opening looks for the key file and the features at once.
 async function toggleDetails($: EngineInterface): Promise<void> {
   await update($, isOpen, open => !open)
   await watchKeyFile($)
+  await watchFeatures($)
 }
 
 // The key button: runs the keyCommand setting on the person's own press (so it may read what Claude may not), shows
@@ -461,6 +547,8 @@ export const register: Register = (on, options) => {
   key.label = text(options.keyLabel) || key.label
   key.done = text(options.keyDonePrompt)
   key.needs = text(options.keyNeedsFile)
+  feature.dir = text(options.featuresDir).replace(/\/+$/, '')
+  feature.prompt = text(options.featurePrompt)
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -477,6 +565,7 @@ export const register: Register = (on, options) => {
     void refreshTailscale($)
     $.clock.every(TS_EVERY_MS, () => refreshTailscale($))
     if (key.needs && key.command) $.clock.every(KEY_FILE_EVERY_MS, () => watchKeyFile($))
+    if (feature.dir) $.clock.every(KEY_FILE_EVERY_MS, () => watchFeatures($))
     return next(e)
   })
 
@@ -640,6 +729,37 @@ export const register: Register = (on, options) => {
       )
     }
 
+    // A row per feature of each running branch whose launcher wrote a status file: on or off, and its switch.
+    const statuses = running ? Object.values(await read($, features)) : []
+    const fBusy = await read($, featureBusy)
+    const many = statuses.length > 1
+    const featureRows = statuses.flatMap(s =>
+      s.features.map(f => {
+        const isOn = f.state === 'on'
+        const pending = fBusy[`${s.branchRef}:${f.name}`]
+        return row(
+          `feat-${s.branchRef}-${f.name}`,
+          [
+            isOn ? <Text key="dot" color="success">●</Text> : <Text key="dot" dimColor>●</Text>,
+            <Text key="name">{many && s.repo ? `${f.label} (${s.repo})` : f.label}</Text>,
+            <Text key="state" dimColor>
+              {isOn ? 'on' : f.state === 'off' ? (f.outside ? 'off · reaches people outside' : 'off') : f.state}
+            </Text>,
+          ],
+          pending ? (
+            <Text key="wait" dimColor>switching {pending.want}…</Text>
+          ) : feature.prompt ? (
+            <Button
+              key={`feat-${f.name}`}
+              label={isOn ? 'Turn off' : 'Turn on'}
+              variant="secondary"
+              onPress={() => void setFeature($, s.branchRef, f, isOn ? 'off' : 'on')}
+            />
+          ) : null,
+        )
+      }),
+    )
+
     let tailnet
     if (t.kind === 'on') {
       tailnet = (
@@ -692,8 +812,9 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column" width="100%" rowGap={1}>
         {supabase}
-        {/* Features: what runs beside the branch, each a row with its own switch. Tailscale is the first. */}
-        {tailnet ? <Text key="features" dimColor>Features</Text> : null}
+        {/* Features: what runs beside the branch, each a row with its own switch: the server's, then Tailscale. */}
+        {tailnet || featureRows.length ? <Text key="features" dimColor>Features</Text> : null}
+        {featureRows}
         {tailnet ?? null}
         <Box key="foot" flexDirection="row" justifyContent="flex-end" width="100%">
           <Button key="hide" label="Hide" role="dismiss" onPress={() => update($, isOpen, () => false)} />

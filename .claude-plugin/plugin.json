@@ -1,6 +1,6 @@
 {
   "name": "supabase-branching-status",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Shows under the chat box whether a Supabase development branch is running (🟢 on, 🔴 off); its details list the branch and features beside it, such as Tailscale sharing, with a switch for each.",
   "author": {
     "name": "Poom"
@@ -60,6 +60,18 @@
       "type": "string",
       "title": "Key command needs this file",
       "description": "When set, the key button shows \"waiting for branch keys…\" until this file exists (absolute, or relative to the key command folder), e.g. .scratch/branch.env, so it can't be pressed before your start step has written the branch's keys.",
+      "default": ""
+    },
+    "featuresDir": {
+      "type": "string",
+      "title": "Features folder",
+      "description": "When set (absolute path), the details show a row per feature of each running branch (SMS, Lark, AI Gateway …), read from <folder>/<branch ref>.json, which your launcher writes when it starts the server: {\"repo\", \"branchRef\", \"at\", \"features\": [{\"name\", \"label\", \"state\", \"outside\"}]}.",
+      "default": ""
+    },
+    "featurePrompt": {
+      "type": "string",
+      "title": "Feature switch prompt",
+      "description": "When set (e.g. /my-branch-skill feature), a feature's switch sends this to Claude followed by \"<name> <on|off>\", plus \"confirmed\" when you already said yes to turning on a feature that reaches people outside.",
       "default": ""
     }
   }
